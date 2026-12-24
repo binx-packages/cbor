@@ -1,0 +1,45 @@
+/*
+  cbor_bench.bx: benchmarks (binx bench). The same work as Go's in
+  bench/go, on the same input: bench/orders.cbor, made-up café orders
+  (bench/make_input.py writes it). Each benchmark reads the file first, as
+  Go's does; "read only" measures that part alone. README.md has the
+  numbers.
+*/
+
+import cbor
+import fs
+
+private fn input(name: String) -> Bytes {
+  fs.read_bytes("bench/{name}") catch "".to_bytes()
+}
+
+private fn orders() -> cbor.Value {
+  cbor.decode(input("orders.cbor")) catch cbor.Null
+}
+
+// Reading the file alone, to subtract.
+fn bench_read_only() -> Int {
+  input("orders.cbor").len()
+}
+
+fn bench_decode() -> Int {
+  orders().len()
+}
+
+fn bench_decode_encode() -> Int {
+  orders().encode().len()
+}
+
+fn bench_decode_encode_deterministic() -> Int {
+  orders().encode_deterministic().len()
+}
+
+// A passkey's public key, 1000 times.
+fn bench_cose_key() -> Int {
+  let key = input("cose_key.cbor")
+  var sum = 0
+  for _ in 0..1000 {
+    sum += (cbor.decode(key) catch cbor.Null).len()
+  }
+  sum
+}

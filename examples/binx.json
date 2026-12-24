@@ -1,0 +1,6 @@
+{
+  "name": "cbor_examples",
+  "dependencies": {
+    "cbor": ".."
+  }
+}

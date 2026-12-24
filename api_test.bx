@@ -1,0 +1,633 @@
+/*
+  api_test.bx: reading values, changed copies, builders, options and
+  limits, encoding, big numbers, times and JSON.
+*/
+
+import cbor
+import json
+import process
+import time
+
+private fn data(hex: String) -> Bytes {
+  cbor.from_hex(hex) ?? "".to_bytes()
+}
+
+private fn nothing() -> cbor.Value {
+  cbor.Null
+}
+
+// The message of the failure reading `hex`, or "read".
+private fn problem(hex: String, o: cbor.Options) -> String {
+  match cbor.decode_with(data(hex), o) {
+    ok(_) -> "read"
+    err(e) -> e.message
+  }
+}
+
+private fn order() -> cbor.Value {
+  let lines = cbor.list().string("latte").int(525).float(1.5).bool(true).bytes(data("0102")).value(cbor.Undefined).done()
+  cbor.map()
+    .string("city", "Montreal")
+    .int("cents", 525)
+    .float("gst", 0.25)
+    .bool("paid", true)
+    .bytes("seal", data("beef"))
+    .value("lines", lines)
+    .int_at(1, 2)
+    .string_at(-1, "x")
+    .bytes_at(-2, data("00"))
+    .value_at(-3, cbor.Null)
+    .done()
+}
+
+// ================================================================ kinds and accessors
+
+fn test_kinds() -> ! {
+  let o = order()
+  let lines = o.get("lines") ?? nothing()
+  assert_eq(o.kind(), "map")
+  assert(o.is_map(), "map")
+  assert(lines.is_array(), "array")
+  assert((o.get("city") ?? nothing()).is_string(), "string")
+  assert((o.get("cents") ?? nothing()).is_integer(), "integer")
+  assert((o.get("gst") ?? nothing()).is_float(), "float")
+  assert((o.get("paid") ?? nothing()).is_bool(), "bool")
+  assert((o.get("seal") ?? nothing()).is_bytes(), "bytes")
+  assert((o.get_int(-3) ?? cbor.Undefined).is_null(), "null")
+  assert((lines.at(-1) ?? nothing()).is_undefined(), "undefined")
+  assert(cbor.tag(32, cbor.string("a")).is_tag(), "tag")
+  assert_eq(cbor.simple(16).kind(), "simple")
+  assert_eq(cbor.decode(data("1bffffffffffffffff")).kind(), "integer")
+}
+
+fn test_accessors() -> ! {
+  let o = order()
+  assert_eq((o.get("city") ?? nothing()).as_string() ?? "", "Montreal")
+  assert_eq((o.get("cents") ?? nothing()).as_int() ?? 0, 525)
+  assert_eq((o.get("cents") ?? nothing()).as_float() ?? 0.0, 525.0)
+  assert_eq((o.get("gst") ?? nothing()).as_float() ?? 0.0, 0.25)
+  assert_eq(cbor.decode(data("1bffffffffffffffff")).as_float() ?? 0.0, 18446744073709551615.0)
+  assert((o.get("paid") ?? nothing()).as_bool() ?? false, "paid")
+  assert_eq(((o.get("seal") ?? nothing()).as_bytes() ?? data("")).hex(), "beef")
+  assert_eq(((o.get("lines") ?? nothing()).as_array() ?? []).len(), 6)
+  assert_eq((o.as_map() ?? cbor.Pairs()).len(), 10)
+
+  let t = cbor.tag(32, cbor.tag(33, cbor.string("a")))
+  assert_eq(t.tag_number() ?? 0, 32)
+  assert_eq((t.tag_content() ?? nothing()).tag_number() ?? 0, 33)
+  assert_eq(t.untagged().as_string() ?? "", "a")
+
+  // The wrong kind gives none.
+  let gst = o.get("gst") ?? nothing()
+  assert_eq(gst.as_int() ?? -1, -1)
+  assert_eq(gst.as_string() ?? "-", "-")
+  assert_eq(gst.as_bool() ?? false, false)
+  assert_eq((gst.as_bytes() ?? data("ff")).hex(), "ff")
+  assert_eq((gst.as_array() ?? [nothing()]).len(), 1)
+  assert_eq((gst.as_map() ?? cbor.Pairs()).len(), 0)
+  assert_eq(gst.tag_number() ?? -1, -1)
+  assert((gst.tag_content() ?? nothing()).is_null(), "no content")
+  assert_eq((o.get("city") ?? nothing()).as_float() ?? -1.0, -1.0)
+  assert_eq(gst.integer_text() ?? "-", "-")
+}
+
+fn test_inside() {
+  let o = order()
+  let lines = o.get("lines") ?? nothing()
+  assert_eq(o.len(), 10)
+  assert_eq(lines.len(), 6)
+  assert_eq(cbor.Null.len(), 0)
+  assert_eq(o.keys().len(), 10)
+  assert_eq(lines.keys().len(), 0)
+  assert_eq(o.items().len(), 10)
+  assert_eq(lines.items().len(), 6)
+  assert_eq(cbor.Null.items().len(), 0)
+  assert_eq((lines.at(0) ?? nothing()).as_string() ?? "", "latte")
+  assert((lines.at(6) ?? nothing()).is_null(), "past the end")
+  assert((lines.at(-7) ?? nothing()).is_null(), "before the start")
+  assert((o.at(0) ?? nothing()).is_null(), "not an array")
+  assert(o.has("city"), "has")
+  assert(not o.has("town"), "hasn't")
+  assert(not lines.has("city"), "not a map")
+  assert((lines.get("city") ?? nothing()).is_null(), "not a map")
+
+  let p = o.as_map() ?? cbor.Pairs()
+  assert_eq(p.key(0).as_string() ?? "", "city")
+  assert_eq(p.value(1).as_int() ?? 0, 525)
+}
+
+// ================================================================ keys of every kind
+
+fn test_any_key() -> ! {
+  // 1, 1.0, "1", h'31', [1], {1: 1}, 32(1), true and null are nine keys.
+  let hex = "a9 01 00 f93c00 01 6131 02 4131 03 8101 04 a10101 05 d82001 06 f5 07 f6 08"
+  let m = cbor.decode(data(hex))
+  assert_eq(m.len(), 9)
+  let one = cbor.int(1)
+  assert_eq((m.get_int(1) ?? nothing()).as_int() ?? -1, 0)
+  assert_eq((m.get_value(cbor.float(1.0)) ?? nothing()).as_int() ?? -1, 1)
+  assert_eq((m.get("1") ?? nothing()).as_int() ?? -1, 2)
+  assert_eq((m.get_value(cbor.bytes("1".to_bytes())) ?? nothing()).as_int() ?? -1, 3)
+  assert_eq((m.get_value(cbor.array([one])) ?? nothing()).as_int() ?? -1, 4)
+  assert_eq((m.get_value(cbor.empty_map().with_int(1, one)) ?? nothing()).as_int() ?? -1, 5)
+  assert_eq((m.get_value(cbor.tag(32, one)) ?? nothing()).as_int() ?? -1, 6)
+  assert_eq((m.get_value(cbor.bool(true)) ?? nothing()).as_int() ?? -1, 7)
+  assert_eq((m.get_value(cbor.Null) ?? nothing()).as_int() ?? -1, 8)
+  assert((m.get_value(cbor.Undefined) ?? nothing()).is_null(), "no such key")
+
+  // The same without an index: keys compared one by one.
+  let small = cbor.decode(data("a5 f93c00 01 6131 02 4131 03 f5 07 01 09"))
+  assert_eq((small.get_value(cbor.float(1.0)) ?? nothing()).as_int() ?? -1, 1)
+  assert_eq((small.get("1") ?? nothing()).as_int() ?? -1, 2)
+  assert_eq((small.get_value(cbor.bytes("1".to_bytes())) ?? nothing()).as_int() ?? -1, 3)
+  assert_eq((small.get_value(cbor.bool(true)) ?? nothing()).as_int() ?? -1, 7)
+  assert_eq((small.get_int(1) ?? nothing()).as_int() ?? -1, 9)
+}
+
+fn test_many_keys() -> ! {
+  var b = cbor.map()
+  for i in 0..100 {
+    b = b.int("k{i}", i)
+  }
+  let m = cbor.decode(b.done().encode())
+  assert_eq(m.len(), 100)
+  for i in 0..100 {
+    assert_eq((m.get("k{i}") ?? nothing()).as_int() ?? -1, i)
+  }
+  assert(not m.has("k100"), "k100")
+
+  let less = m.without(cbor.string("k50"))
+  assert_eq(less.len(), 99)
+  assert(not less.has("k50"), "k50 is gone")
+  assert_eq((less.get("k99") ?? nothing()).as_int() ?? -1, 99)
+  assert_eq((m.with("k7", cbor.int(-7)).get("k7") ?? nothing()).as_int() ?? 0, -7)
+}
+
+fn test_map_of() -> ! {
+  var keys: List[cbor.Value] = []
+  var values: List[cbor.Value] = []
+  for i in 0..20000 {
+    keys.push(cbor.int(i))
+    values.push(cbor.int(i * 2))
+  }
+  let large = cbor.map_of(keys, values)
+  assert_eq((large.get_int(19999) ?? nothing()).as_int() ?? 0, 39998)
+  let back = cbor.decode(large.encode())
+  assert_eq((back.get_int(19999) ?? nothing()).as_int() ?? 0, 39998)
+
+  let small = cbor.map_of([cbor.int(1)], [cbor.int(2)])
+  assert_eq(small.diagnostic(), "\{1: 2\}")
+  let nested = cbor.map_of([cbor.array([])], [cbor.int(2)])
+  assert_eq(nested.diagnostic(), "\{[]: 2\}")
+
+  match cbor.map_of([cbor.int(1)], []) {
+    ok(_) -> assert(false, "made")
+    err(e) -> assert_eq(e.message, "1 keys for 0 values")
+  }
+  match cbor.map_of([cbor.int(1), cbor.int(1)], [cbor.int(2), cbor.int(3)]) {
+    ok(_) -> assert(false, "made")
+    err(e) -> assert_eq(e.message, "a key is there twice")
+  }
+}
+
+// ================================================================ changed copies
+
+fn test_changed_copies() {
+  let o = cbor.empty_map().with("city", cbor.string("Laval")).with_int(3, cbor.int(-7))
+  assert_eq(o.diagnostic(), '{"city": "Laval", 3: -7}')
+  assert_eq(o.with("city", cbor.string("Gatineau")).diagnostic(), '{"city": "Gatineau", 3: -7}')
+  assert_eq(o.diagnostic(), '{"city": "Laval", 3: -7}')
+  assert_eq(o.without(cbor.int(3)).diagnostic(), '{"city": "Laval"}')
+  assert_eq(o.without(cbor.int(4)).len(), 2)
+  assert_eq(cbor.int(1).without(cbor.int(4)).diagnostic(), "1")
+  assert_eq(cbor.int(1).with("a", cbor.int(2)).diagnostic(), '{"a": 2}')
+  assert_eq(cbor.strings(["a", "b"]).push(cbor.int(1)).diagnostic(), '["a", "b", 1]')
+  assert_eq(cbor.int(1).push(cbor.int(2)).diagnostic(), "[2]")
+}
+
+// ================================================================ limits and policies
+
+fn test_duplicate_keys() -> ! {
+  let twice = "a3 6161 01 6162 02 6161 03"
+  assert_eq(problem(twice, cbor.Options()), 'byte 7: the key "a" is twice in one map')
+  let last = cbor.decode_with(data(twice), cbor.Options(duplicates: "last"))
+  assert_eq(last.diagnostic(), '{"a": 3, "b": 2}')
+  let first = cbor.decode_with(data(twice), cbor.Options(duplicates: "first"))
+  assert_eq(first.diagnostic(), '{"a": 1, "b": 2}')
+
+  // The same key in another encoding is still the same key.
+  assert_eq(problem("a2 01 00 1801 00", cbor.Options()), "byte 3: the key 1 is twice in one map")
+  assert_eq(problem("bf 6161 01 7f6161ff 02 ff", cbor.Options()), 'byte 4: the key "a" is twice in one map')
+  assert_eq(problem("a2 a201000200 00 a202000100 00", cbor.Options()), "byte 7: the key (map) is twice in one map")
+  assert_eq(problem("a2 f93c00 00 fa3f800000 00", cbor.Options()), "byte 5: the key (float) is twice in one map")
+
+  // Tag 2 over h'01' is the number 1 written the long way.
+  assert_eq(problem("a2 c24101 00 01 00", cbor.Options()), "byte 5: the key 1 is twice in one map")
+  assert_eq(problem("a2 01 00 c2420001 00", cbor.Options()), "byte 3: the key (tag) is twice in one map")
+
+  // A long key isn't copied into the message.
+  let long = "{("6161616161616161".replace("61", "61616161616161616161"))}"
+  assert_eq(long.len(), 160)
+  assert_eq(problem("a2 7850{long} 01 7850{long} 02", cbor.Options()), "byte 84: the key (a text of 80 bytes) is twice in one map")
+}
+
+fn test_depth() {
+  var hex = "00"
+  for _ in 0..128 {
+    hex = "81" + hex
+  }
+  assert_eq(problem(hex, cbor.Options()), "read")
+  assert_eq(problem("81" + hex, cbor.Options()), "byte 128: nesting deeper than 128 levels")
+  assert_eq(problem("8180", cbor.Options(max_depth: 1)), "byte 1: nesting deeper than 1 levels")
+  assert_eq(problem("819fff", cbor.Options(max_depth: 1)), "byte 1: nesting deeper than 1 levels")
+  assert_eq(problem("81a0", cbor.Options(max_depth: 1)), "byte 1: nesting deeper than 1 levels")
+  assert_eq(problem("81d82000", cbor.Options(max_depth: 1)), "byte 1: nesting deeper than 1 levels")
+
+  // A million tags or arrays don't use up the stack.
+  let deep = List.filled(1_000_000, 0xC1)
+  assert(not cbor.valid(Bytes.from_list(deep) ?? data("00")), "a million tags")
+}
+
+fn test_depth_of_keys() {
+  // [[[[1]]]] as a key is fine, one more level isn't.
+  assert_eq(problem("a1 8181818101 00", cbor.Options()), "read")
+  assert_eq(problem("a1 818181818101 00", cbor.Options()), "byte 5: nesting deeper than 128 levels")
+  assert_eq(problem("bf 818181818101 00 ff", cbor.Options()), "byte 5: nesting deeper than 128 levels")
+  assert_eq(problem("a1 818181818101 00", cbor.Options(max_key_depth: 5)), "read")
+  assert_eq(problem("a1 8101 00", cbor.Options(max_depth: 1)), "byte 1: nesting deeper than 1 levels")
+}
+
+fn test_sizes() {
+  assert_eq(problem("6161", cbor.Options(max_size: 1)), "byte 0: the data is 2 bytes, more than the limit of 1")
+  assert_eq(problem("6161", cbor.Options(max_size: 0)), "read")
+  assert_eq(problem("63616263", cbor.Options(max_string: 2)), "byte 0: a string of 3 bytes, more than the limit of 2")
+  assert_eq(problem("5f41014102ff", cbor.Options(max_string: 1)), "byte 0: a string of 2 bytes, more than the limit of 1")
+  assert_eq(problem("83010203", cbor.Options(max_items: 2)), "byte 0: more than the limit of 2 items")
+  assert_eq(problem("9f010203ff", cbor.Options(max_items: 2)), "byte 0: more than the limit of 2 items")
+
+  // Announced sizes that the data can't hold are refused before any memory
+  // is asked for, up to 2^64 - 1.
+  assert_eq(problem("9b7fffffffffffffff", cbor.Options()), "byte 0: more items announced than the data left can hold")
+  assert_eq(problem("9bffffffffffffffff", cbor.Options()), "byte 0: more items announced than the data left can hold")
+  assert_eq(problem("bb7fffffffffffffff", cbor.Options()), "byte 0: more items announced than the data left can hold")
+  assert_eq(problem("a2010203", cbor.Options()), "byte 0: more items announced than the data left can hold")
+  assert_eq(problem("5bffffffffffffffff", cbor.Options()), "byte 0: a string is longer than the data left")
+  assert_eq(problem("5f5b7fffffffffffffff", cbor.Options()), "byte 1: a string is longer than the data left")
+}
+
+fn test_messages() -> ! {
+  let o = cbor.Options()
+  assert_eq(problem("", o), "byte 0: the data ends where a value should start")
+  assert_eq(problem("19", o), "byte 0: the data ends inside a head")
+  assert_eq(problem("1c", o), "byte 0: 0x1c isn't a CBOR head (lengths 28 to 30 are reserved)")
+  assert_eq(problem("1f", o), "byte 0: 0x1f isn't a CBOR head (numbers and tags have no indefinite length)")
+  assert_eq(problem("ff", o), "byte 0: a break (0xFF) with nothing of indefinite length to end")
+  assert_eq(problem("f818", o), "byte 0: simple(24) in two bytes: only 32 to 255 are allowed there")
+  assert_eq(problem("0000", o), "byte 1: 1 more bytes after the value: only one is allowed")
+  assert_eq(problem("5f4101", o), "byte 0: the data ends inside a string of indefinite length")
+  assert_eq(problem("5f59", o), "byte 1: the data ends inside a head")
+  assert_eq(problem("5f6101ff", o), "byte 1: a string of indefinite length holds only whole strings of its own kind")
+  assert_eq(problem("62c328", o), "byte 1: text that isn't UTF-8")
+
+  // A character cut between two pieces isn't text either (RFC 8949, 3.2.3).
+  assert_eq(problem("7f61c361bcff", o), "byte 2: text that isn't UTF-8")
+  assert_eq(problem("9f01ff", cbor.Options(indefinite: false)), "byte 0: indefinite lengths aren't accepted here")
+  assert_eq(problem("c100", cbor.Options(tags: false)), "byte 0: tags aren't accepted here (tag 1)")
+
+  match cbor.decode(data("82001c")) {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(e.fields["offset"] ?? "", "2")
+  }
+}
+
+fn test_valid() {
+  assert(cbor.valid(data("a0")), "an empty map")
+  assert(not cbor.valid(data("a1")), "a map cut short")
+}
+
+fn test_first_and_sequence() -> ! {
+  let b = data("00 a10203 6161")
+  let first = cbor.decode_first(b, 1, cbor.Options())
+  assert_eq(first.value.diagnostic(), "\{2: 3\}")
+  assert_eq(first.at, 4)
+  for at in [-1, 7] {
+    match cbor.decode_first(b, at, cbor.Options()) {
+      ok(_) -> assert(false, "read")
+      err(e) -> assert_eq(e.message, "byte {at}: past the end of the data (6 bytes)")
+    }
+  }
+
+  let all = cbor.decode_sequence(b, cbor.Options())
+  assert_eq(all.len(), 3)
+  assert_eq(cbor.encode_sequence(all, cbor.EncodeOptions()).hex(), b.hex())
+  assert_eq(cbor.decode_sequence(data(""), cbor.Options()).len(), 0)
+}
+
+// ================================================================ deterministic encoding
+
+fn test_sorted_keys() -> ! {
+  // RFC 8949, section 4.2.1: 10, 100, -1, "z", "aa", [100], [-1], false;
+  // section 4.2.3: 10, -1, false, 100, "z", [-1], "aa", [100].
+  let keys = "0a 1864 20 617a 626161 811864 8120 f4".split(" ")
+  let mixed = cbor.decode(data("a8 f400 811864 00 626161 00 0a 00 8120 00 617a 00 20 00 1864 00"))
+  assert_eq(mixed.encode_deterministic().hex(), "a8" + keys.join("00") + "00")
+  let by_length = "0a 20 f4 1864 617a 8120 626161 811864".split(" ")
+  let old = cbor.encode_with(mixed, cbor.EncodeOptions(sort: "length_first"))
+  assert_eq(old.hex(), "a8" + by_length.join("00") + "00")
+
+  // Read back strictly: each only in its own order.
+  let bytewise = cbor.Options(deterministic: "bytewise")
+  let length_first = cbor.Options(deterministic: "length_first")
+  assert(cbor.decode_with(mixed.encode_deterministic(), bytewise).equals(mixed), "bytewise")
+  assert(cbor.decode_with(old, length_first).equals(mixed), "length first")
+  assert_eq(problem(old.hex(), bytewise), "byte 7: map keys aren't sorted")
+  assert_eq(problem(mixed.encode_deterministic().hex(), length_first), "byte 6: map keys aren't sorted")
+}
+
+fn test_strict_reading() {
+  let o = cbor.Options(deterministic: "bytewise")
+  let long = "byte 0: a number or length isn't in its shortest form"
+  for hex in ["1817", "1900ff", "1a0000ffff", "1b00000000ffffffff", "3800", "580101", "780161", "980100", "b8010000", "d81701"] {
+    assert_eq(problem(hex, o), long)
+  }
+  for hex in ["1818", "190100", "1a00010000", "1b0000000100000000", "1bffffffffffffffff", "f97e00", "fa47c35000", "a201000200"] {
+    assert_eq(problem(hex, o), "read")
+  }
+  for hex in ["fa3f800000", "fb3ff8000000000000", "fa7fc00000", "f97e01", "fb7ff0000000000000"] {
+    assert_eq(problem(hex, o), "byte 0: a float isn't in its shortest form")
+  }
+  assert_eq(problem("9f01ff", o), "byte 0: indefinite lengths aren't accepted here")
+  assert_eq(problem("a2010001 00", o), "byte 3: map keys aren't sorted")
+  assert_eq(problem("c24101", o), "byte 0: a big number that isn't in its shortest form")
+  assert_eq(problem("c249000000000000000001", o), "byte 0: a big number that isn't in its shortest form")
+  assert_eq(problem("c201", o), "read")
+  assert_eq(problem("c249010000000000000000", o), "read")
+}
+
+fn test_equal() -> ! {
+  let a = cbor.decode(data("a201020304"))
+  let b = cbor.decode(data("bf03041801 02ff"))
+  assert(a.equals(b), "any order, any encoding")
+  assert(not cbor.int(1).equals(cbor.float(1.0)), "1 and 1.0")
+  assert(cbor.decode(data("c24101")).equals(cbor.int(1)), "a small big number")
+  assert(cbor.decode(data("c3420001")).equals(cbor.int(-2)), "a small negative one")
+}
+
+// ================================================================ writing
+
+fn test_sizes_of_heads() -> ! {
+  for n in [0, 23, 24, 255, 256, 65535, 65536, 4294967295, 4294967296, 9223372036854775807] {
+    for sign in [1, -1] {
+      let v = cbor.int(n * sign)
+      assert_eq(cbor.decode(v.encode()).as_int() ?? 7, n * sign)
+    }
+  }
+  assert_eq(cbor.int(-9223372036854775807 - 1).encode().hex(), "3b7fffffffffffffff")
+  assert_eq(cbor.int(4294967296).encode().hex(), "1b0000000100000000")
+
+  // Strings around the size where they're kept whole.
+  for n in [0, 1, 23, 24, 47, 48, 49, 255, 256, 70000] {
+    let b = Bytes.from_list(List.filled(n, 97)) ?? data("")
+    let v = cbor.list().bytes(b).string(b.to_string() ?? "").int(n).done()
+    let back = cbor.decode(v.encode())
+    assert(back.equals(v), "{n} bytes")
+    assert(((back.at(0) ?? nothing()).as_bytes() ?? data("")) == b, "{n} bytes")
+  }
+}
+
+fn test_floats() -> ! {
+  // Every 16-bit float reads and writes back as itself (one NaN).
+  for bits in 0..65536 {
+    let b = Bytes.from_list([0xF9, bits >> 8, bits & 255]) ?? data("")
+    let nan = bits & 0x7C00 == 0x7C00 and bits & 0x3FF != 0
+    assert_eq(cbor.decode(b).encode().hex(), if nan { "f97e00" } else { b.hex() })
+  }
+
+  // The neighbours of what 16 bits can hold need 32, then 64.
+  assert_eq(cbor.float(65504.0).encode().hex(), "f97bff")
+  assert_eq(cbor.float(65536.0).encode().hex(), "fa47800000")
+  assert_eq(cbor.float(65505.0).encode().hex(), "fa477fe100")
+  assert_eq(cbor.float(1.0 / 33554432.0).encode().hex(), "fa33000000")
+  assert_eq(cbor.float(3.0 / 33554432.0).encode().hex(), "fa33c00000")
+  assert_eq(cbor.float(0.1).encode().hex(), "fb3fb999999999999a")
+  assert_eq(cbor.encode_with(cbor.float(1.5), cbor.EncodeOptions(wide_floats: true)).hex(), "fb3ff8000000000000")
+  assert_eq(cbor.encode(cbor.float(1.5)).hex(), "f93e00")
+}
+
+fn test_indefinite_writing() -> ! {
+  let one = cbor.int(1).encode()
+  let end = cbor.end_indefinite()
+  assert_eq(cbor.decode(cbor.start_array() + one + end).diagnostic(), "[1]")
+  assert_eq(cbor.decode(cbor.start_map() + one + one + end).diagnostic(), "\{1: 1\}")
+  assert_eq(cbor.decode(cbor.start_text() + cbor.string("Laval").encode() + end).diagnostic(), '"Laval"')
+  assert_eq(cbor.decode(cbor.start_bytes() + cbor.bytes(data("01")).encode() + end).diagnostic(), "h'01'")
+  assert_eq(cbor.decode(cbor.start_bytes() + end).diagnostic(), "h''")
+}
+
+fn test_simple_values() -> ! {
+  assert_eq(cbor.simple(19).encode().hex(), "f3")
+  assert_eq(cbor.simple(32).encode().hex(), "f820")
+  for code in [-1, 20, 24, 31, 256] {
+    match cbor.simple(code) {
+      ok(_) -> assert(false, "simple({code})")
+      err(e) -> assert_eq(e.message, "simple({code}) can't be made: it's 0 to 19 or 32 to 255")
+    }
+  }
+}
+
+private fn write_wrong() {
+  print(cbor.Simple(24).encode().hex())
+}
+
+fn test_a_wrong_simple_value_never_gets_written() {
+  let p = spawn write_wrong()
+  match p.wait() {
+    Crashed(message) -> assert(message.contains("simple(24) can't be written"), message)
+    _ -> assert(false, "written")
+  }
+}
+
+// ================================================================ big numbers
+
+fn test_big_numbers() -> ! {
+  let cases = {
+    "0": "00",
+    "-0": "00",
+    "007": "07",
+    "-1": "20",
+    "9223372036854775807": "1b7fffffffffffffff",
+    "9223372036854775808": "1b8000000000000000",
+    "-9223372036854775808": "3b7fffffffffffffff",
+    "-9223372036854775809": "3b8000000000000000",
+    "18446744073709551615": "1bffffffffffffffff",
+    "18446744073709551616": "c249010000000000000000",
+    "-18446744073709551616": "3bffffffffffffffff",
+    "-18446744073709551617": "c349010000000000000000",
+    "1000000000000000000000000000000": "c24d0c9f2c9cd04674edea40000000",
+    "-1000000000000000000000000000000": "c34d0c9f2c9cd04674edea3fffffff"
+  }
+  for text in cases.keys() {
+    let v = cbor.integer(text)
+    assert_eq(v.encode().hex(), cases[text] ?? "")
+    if text != "-0" and text != "007" {
+      assert_eq(cbor.decode(v.encode()).integer_text() ?? "", text)
+    }
+  }
+
+  for text in ["", "-", "1.5", "+1", " 1", "abc", "9" + "0000000000".replace("0", "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")] {
+    match cbor.integer(text) {
+      ok(_) -> assert(false, "\"{text}\" read as a number")
+      err(e) -> assert(e.message.contains("isn't a whole number"), e.message)
+    }
+  }
+
+  // Tags 2 and 3 over anything, and too big to convert.
+  assert_eq(cbor.decode(data("c200")).integer_text() ?? "-", "-")
+  assert_eq(cbor.decode(data("c44101")).integer_text() ?? "-", "-")
+  assert_eq(cbor.decode(data("c240")).integer_text() ?? "-", "0")
+  assert_eq(cbor.decode(data("c340")).integer_text() ?? "-", "-1")
+  let huge = cbor.tag(2, cbor.bytes(Bytes.from_list(List.filled(1025, 255)) ?? data("")))
+  assert_eq(huge.integer_text() ?? "-", "-")
+  assert(huge.diagnostic().starts_with("2(h'ffff"), "diagnostic")
+
+  // A carry through every digit: -(10^18), written -1 - (10^18 - 1).
+  assert_eq(cbor.decode(data("c3480de0b6b3a763ffff")).integer_text() ?? "", "-1000000000000000000")
+}
+
+// ================================================================ times and embedded CBOR
+
+fn test_times() -> ! {
+  let t = time.parse("2026-12-17T09:30:00-05:00")
+  assert_eq(cbor.timestamp(t).diagnostic(), "1(1797517800)")
+  assert_eq(cbor.date_text(t).diagnostic(), '0("2026-12-17T09:30:00-05:00")')
+  let back = cbor.timestamp(t).as_time() ?? time.from_unix(0)
+  assert(back.same(t), "tag 1")
+  assert_eq((cbor.date_text(t).as_time() ?? time.from_unix(0)).iso(), t.iso())
+
+  let half = t.add(time.milliseconds(500))
+  assert_eq(cbor.timestamp(half).diagnostic(), "1(1797517800.5)")
+  assert_eq((cbor.timestamp(half).as_time() ?? t).nanosecond(), 500000000)
+  assert_eq((cbor.decode(data("c1f9b800")).as_time() ?? t).iso(), "1969-12-31T23:59:59.5Z")
+
+  // Not a moment.
+  for hex in ["00", "c06141", "c06a323032362d31322d3137", "c101ff", "c16131", "c1fb7ff8000000000000", "c1f97c00", "c11b7fffffffffffffff", "c11bffffffffffffffff", "c001", "c201"] {
+    let v = cbor.decode(data(hex)) catch cbor.Null
+    assert_eq((v.as_time() ?? time.from_unix(77)).unix(), 77)
+  }
+  let bad = cbor.tag(0, cbor.string("2026-13-17T09:30:00-05:00"))
+  assert_eq((bad.as_time() ?? time.from_unix(77)).unix(), 77)
+}
+
+fn test_embedded() -> ! {
+  let v = cbor.embedded(cbor.strings(["Longueuil"]))
+  assert_eq(v.encode().hex(), "d8184b816" + "94c6f6e67756575696c")
+  assert_eq(v.as_embedded().diagnostic(), '["Longueuil"]')
+  assert_eq(cbor.self_described(cbor.int(0)).encode().hex(), "d9d9f700")
+  for wrong in [cbor.int(1), cbor.tag(24, cbor.int(1)), cbor.tag(23, cbor.bytes(data("00")))] {
+    match wrong.as_embedded() {
+      ok(_) -> assert(false, "embedded")
+      err(e) -> assert(e.message.starts_with("not embedded CBOR"), e.message)
+    }
+  }
+}
+
+// ================================================================ JSON and diagnostic notation
+
+type Line {
+  item: String
+  cents: Int
+}
+
+type Order {
+  id: Int
+  city: String
+  rate: Float
+  paid: Bool
+  note: String?
+  lines: List[Line]
+}
+
+fn test_from_and_back() -> ! {
+  let o = Order(1042, "Montr\"éal\\", 9.975, true, none, [Line("latte", 525), Line("croissant", 725)])
+  let v = cbor.from(o)
+  assert_eq(v.diagnostic(), '{"id": 1042, "city": "Montr\"éal\\\\", "rate": 9.975, "paid": true, "note": null, "lines": [{"item": "latte", "cents": 525}, {"item": "croissant", "cents": 725}]}')
+  let back: Order? = json.decode(cbor.decode(v.encode()).to_json())
+  let b = back ?? Order(0, "", 0.0, false, none, [])
+  assert_eq(b.city, o.city)
+  assert_eq(b.rate, 9.975)
+  assert_eq(b.lines[1].cents, 725)
+
+  let empty: List[Int] = []
+  assert_eq(cbor.from(empty).diagnostic(), "[]")
+  assert_eq(cbor.from(-12).diagnostic(), "-12")
+  assert_eq(cbor.from(1e300).diagnostic(), "1e300")
+  assert_eq(cbor.from({"a": false}).diagnostic(), '{"a": false}')
+}
+
+fn test_to_json() -> ! {
+  // Tags 21, 22 and 23 choose how the bytes inside them are written.
+  let cases = {
+    "a3 01 f97e00 f5 f7 4101 f0": '{"1":null,"true":null,"h\'01\'":null}',
+    "43fbff00": '"-_8A"',
+    "d543fbff00": '"-_8A"',
+    "d643fbff00": '"+/8A"',
+    "d743fbff00": '"fbff00"',
+    "d78243fbff00d643fbff00": '["fbff00","+/8A"]',
+    "c249010000000000000000": '"AQAAAAAAAAAA"',
+    "c349010000000000000000": '"~AQAAAAAAAAAA"',
+    "1bffffffffffffffff": "18446744073709551615",
+    "f97c00": "null",
+    "f4": "false",
+    "f5": "true",
+    "f6": "null",
+    "f93e00": "1.5",
+    "c11a514b67b0": "1363896240"
+  }
+  for hex in cases.keys() {
+    assert_eq(cbor.decode(data(hex)).to_json(), cases[hex] ?? "")
+  }
+}
+
+fn test_diagnostic_of_large_tags() -> ! {
+  let v = cbor.decode(data("dbffffffffffffffff00"))
+  assert_eq(v.diagnostic(), "18446744073709551615(0)")
+  assert_eq(v.encode().hex(), "dbffffffffffffffff00")
+}
+
+fn test_from_hex() {
+  assert_eq((cbor.from_hex("0A b\tC\r\n") ?? data("")).hex(), "0abc")
+  assert_eq((cbor.from_hex("0g") ?? data("ff")).hex(), "ff")
+  assert_eq((cbor.from_hex("012") ?? data("ff")).hex(), "ff")
+}
+
+// ================================================================ hostile input
+
+// Random bytes, and valid data with one byte changed: an answer each time,
+// and what is accepted can be written and read again as the same value.
+fn test_random_bytes() -> ! {
+  let sample = order().encode()
+  var seed = 20261223
+  for round in 0..20000 {
+    var list: List[Int] = []
+    if round % 2 == 0 {
+      for i in 0..sample.len() {
+        list.push(sample.byte(i))
+      }
+      seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+      list[(seed >> 8) % list.len()] = (seed >> 16) & 255
+    } else {
+      for _ in 0..(round % 40) + 1 {
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        list.push((seed >> 16) & 255)
+      }
+    }
+    let b = Bytes.from_list(list) ?? data("")
+    match cbor.decode(b) {
+      ok(v) -> {
+        let strict = cbor.Options(deterministic: "bytewise")
+        assert(cbor.decode_with(v.encode_deterministic(), strict).equals(v), b.hex())
+      }
+      err(e) -> assert(e.message.starts_with("byte "), e.message)
+    }
+  }
+}

@@ -1,0 +1,60 @@
+/*
+  montreal.bx: every example of the README. Run it from this folder:
+
+    binx run montreal.bx
+*/
+
+import cbor
+import json
+
+type Line {
+  item: String
+  cents: Int
+}
+
+type Order {
+  id: Int
+  city: String
+  lines: List[Line]
+}
+
+fn main() -> ! {
+  // Writing and reading.
+  let order = cbor.map().string("city", "Montréal").int("cents", 525).float("gst", 0.25).done()
+  let data = order.encode()
+  print(data.hex())
+  let back = cbor.decode(data)
+  print((back.get("cents") ?? cbor.Null).as_int() ?? 0)
+  print(back.diagnostic())
+
+  // Your own types.
+  let typed = cbor.from(Order(id: 7, city: "Québec", lines: [Line("chocolatine", 375)]))
+  print(typed.diagnostic())
+  let again: Order? = json.decode(cbor.decode(typed.encode()).to_json())
+  print((again ?? Order(0, "", [])).city)
+
+  // A COSE key, with whole-number keys.
+  let key = cbor.decode(cbor.from_hex("a3 01 02 03 26 20 01") ?? data)
+  print("{key.diagnostic()} alg {(key.get_int(3) ?? cbor.Null).as_int() ?? 0}")
+
+  // A failure says where.
+  let broken = cbor.decode(cbor.from_hex("a2 61 61 01 61 61 02") ?? data) catch e {
+    print(e.message)
+    cbor.Null
+  }
+  print(broken.kind())
+
+  // The one deterministic encoding, whatever the order of the keys.
+  let a = cbor.map().int("qty", 2).int("id", 1).done()
+  let b = cbor.map().int("id", 1).int("qty", 2).done()
+  print("{a.encode() == b.encode()} {a.encode_deterministic() == b.encode_deterministic()} {a.equals(b)}")
+
+  // Numbers of any size, and tags.
+  let big = cbor.integer("18446744073709551616")
+  print("{big.encode().hex()} {big.integer_text() ?? ""}")
+  print(cbor.tag(32, cbor.string("https://binx-lang.org")).diagnostic())
+
+  // CBOR followed by something else.
+  let first = cbor.decode_first(cbor.from_hex("82 01 02 ff ff") ?? data, 0, cbor.Options())
+  print("{first.value.diagnostic()} ends at byte {first.at}")
+}

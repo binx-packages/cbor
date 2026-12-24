@@ -1,0 +1,1980 @@
+/*
+  cbor: CBOR (RFC 8949), the binary cousin of JSON, as a tree.
+
+  CBOR is what WebAuthn passkeys, COSE signatures, CTAP security keys and
+  many small devices speak. This package reads any CBOR into a `Value`,
+  lets you walk and change it, and writes it back.
+
+    import cbor
+
+    let order = cbor.map().string("city", "Montreal").int("cents", 525).done()
+    let data = order.encode()                              // Bytes
+    let back = cbor.decode(data)
+    print((back.get("cents") ?? cbor.Null).as_int() ?? 0)  // 525
+    print(back.diagnostic())                               // {"city": "Montreal", "cents": 525}
+
+  The reader accepts every form RFC 8949 allows (indefinite lengths, tags,
+  floats of 16, 32 and 64 bits), refuses everything else with the byte
+  where it went wrong, and stops at limits on depth, size and items.
+
+  Contents:
+    - the value
+    - maps: Pairs
+    - making values, builders
+    - reading: decode
+    - writing: encode
+    - whole numbers of any size
+    - diagnostic notation
+    - JSON
+    - small helpers
+*/
+
+import base64
+import json
+import math
+import time
+
+// ================================================================ the value
+
+/*
+  A CBOR value. Whole numbers past BinX's Int (CBOR's go from -2^64 to
+  2^64 - 1) are `Huge`; larger ones still are tags 2 and 3 over bytes, as
+  CBOR has them: `integer_text` reads all three. Maps keep their keys in
+  the order they were read, and a key can be any value.
+*/
+enum Value {
+  Null
+  Undefined
+  Bool(on: Bool)
+  Whole(n: Int)
+
+  // Past an Int: the number is `bits` read as 64 bits without a sign, or
+  // -1 minus that when negative.
+  Huge(negative: Bool, bits: Int)
+
+  Real(x: Float)
+  Text(s: String)
+  Binary(data: Bytes)
+  Arr(list: List[Value])
+  Dict(pairs: Pairs)
+
+  // A tag number and the value it's about. Numbers past an Int, which no
+  // registered tag uses, show as negative (their 64 bits).
+  Tag(number: Int, content: Value)
+
+  // A simple value other than false, true, null and undefined: 0 to 19
+  // and 32 to 255, none of them assigned today.
+  Simple(code: Int)
+
+  // "null", "undefined", "boolean", "integer", "float", "string", "bytes",
+  // "array", "map", "tag" or "simple".
+  fn kind(self) -> String {
+    match self {
+      Null -> "null"
+      Undefined -> "undefined"
+      Bool(_) -> "boolean"
+      Whole(_) -> "integer"
+      Huge(_, _) -> "integer"
+      Real(_) -> "float"
+      Text(_) -> "string"
+      Binary(_) -> "bytes"
+      Arr(_) -> "array"
+      Dict(_) -> "map"
+      Tag(_, _) -> "tag"
+      Simple(_) -> "simple"
+    }
+  }
+
+  fn is_null(self) -> Bool {
+    self.kind() == "null"
+  }
+
+  fn is_undefined(self) -> Bool {
+    self.kind() == "undefined"
+  }
+
+  fn is_bool(self) -> Bool {
+    self.kind() == "boolean"
+  }
+
+  fn is_integer(self) -> Bool {
+    self.kind() == "integer"
+  }
+
+  fn is_float(self) -> Bool {
+    self.kind() == "float"
+  }
+
+  fn is_string(self) -> Bool {
+    self.kind() == "string"
+  }
+
+  fn is_bytes(self) -> Bool {
+    self.kind() == "bytes"
+  }
+
+  fn is_array(self) -> Bool {
+    self.kind() == "array"
+  }
+
+  fn is_map(self) -> Bool {
+    self.kind() == "map"
+  }
+
+  fn is_tag(self) -> Bool {
+    self.kind() == "tag"
+  }
+
+  // ---------------------------------------------------------------- reading a value as BinX
+
+  fn as_bool(self) -> Bool? {
+    match self {
+      Bool(b) -> b
+      _ -> none
+    }
+  }
+
+  // A whole number that fits an Int: none for any other value, a float
+  // included (CBOR keeps 1 and 1.0 apart).
+  fn as_int(self) -> Int? {
+    match self {
+      Whole(n) -> n
+      _ -> none
+    }
+  }
+
+  // A float, or a whole number as the nearest Float.
+  fn as_float(self) -> Float? {
+    match self {
+      Real(x) -> x
+      Whole(n) -> n.to_float()
+      Huge(_, _) -> (self.integer_text() ?? "").to_float()
+      _ -> none
+    }
+  }
+
+  fn as_string(self) -> String? {
+    match self {
+      Text(s) -> s
+      _ -> none
+    }
+  }
+
+  fn as_bytes(self) -> Bytes? {
+    match self {
+      Binary(b) -> b
+      _ -> none
+    }
+  }
+
+  fn as_array(self) -> List[Value]? {
+    match self {
+      Arr(items) -> items
+      _ -> none
+    }
+  }
+
+  fn as_map(self) -> Pairs? {
+    match self {
+      Dict(p) -> p
+      _ -> none
+    }
+  }
+
+  // A tag's number, and the value inside it.
+  fn tag_number(self) -> Int? {
+    match self {
+      Tag(number, _) -> number
+      _ -> none
+    }
+  }
+
+  fn tag_content(self) -> Value? {
+    match self {
+      Tag(_, v) -> v
+      _ -> none
+    }
+  }
+
+  // The value without the tags around it (itself when it has none).
+  fn untagged(self) -> Value {
+    match self {
+      Tag(_, v) -> v.untagged()
+      _ -> self
+    }
+  }
+
+  /*
+    A whole number of any size in decimal: integers, and the big numbers of
+    tags 2 and 3. none for anything else, and for one past 1024 bytes
+    (2466 digits): hostile input shouldn't buy a long division.
+  */
+  fn integer_text(self) -> String? {
+    match self {
+      Whole(n) -> "{n}"
+      Huge(negative, bits) -> big_text(big_endian(bits), negative)
+      Tag(number, v) -> {
+        let b = v.as_bytes() ?? "".to_bytes()
+        if number != 2 and number != 3 or not v.is_bytes() or b.len() > MAX_BIG {
+          return none
+        }
+        big_text(b, number == 3)
+      }
+      _ -> none
+    }
+  }
+
+  // The moment in tag 0 (RFC 3339 text) or tag 1 (seconds since 1970, whole
+  // or not): none for anything else, or a moment out of time.Time's range.
+  fn as_time(self) -> time.Time? {
+    match self {
+      Tag(number, v) -> tagged_time(number, v)
+      _ -> none
+    }
+  }
+
+  // The CBOR held as bytes in tag 24, decoded.
+  fn as_embedded(self) -> Value! {
+    match self {
+      Tag(number, v) -> {
+        if number == 24 and v.is_bytes() {
+          return decode(v.as_bytes() ?? "".to_bytes())
+        }
+        Invalid("not embedded CBOR (tag 24 over bytes)")
+      }
+      _ -> Invalid("not embedded CBOR (tag 24 over bytes)")
+    }
+  }
+
+  // ---------------------------------------------------------------- inside arrays and maps
+
+  // How many items an array has, or pairs a map has; 0 otherwise.
+  fn len(self) -> Int {
+    match self {
+      Arr(items) -> items.len()
+      Dict(p) -> p.len()
+      _ -> 0
+    }
+  }
+
+  // A map's keys in order; [] for anything else.
+  fn keys(self) -> List[Value] {
+    match self {
+      Dict(p) -> p.names
+      _ -> []
+    }
+  }
+
+  // An array's items, or a map's values in order; [] otherwise.
+  fn items(self) -> List[Value] {
+    match self {
+      Arr(items) -> items
+      Dict(p) -> p.vals
+      _ -> []
+    }
+  }
+
+  // A map's value for a text key: none when it's missing or this isn't a map.
+  fn get(self, key: String) -> Value? {
+    self.get_value(Text(key))
+  }
+
+  // A map's value for a whole-number key, as COSE keys and CTAP use.
+  fn get_int(self, key: Int) -> Value? {
+    self.get_value(Whole(key))
+  }
+
+  // A map's value for any key.
+  fn get_value(self, key: Value) -> Value? {
+    match self {
+      Dict(p) -> p.get(key)
+      _ -> none
+    }
+  }
+
+  // Whether a map has the text key.
+  fn has(self, key: String) -> Bool {
+    match self {
+      Dict(p) -> p.find(Text(key)) >= 0
+      _ -> false
+    }
+  }
+
+  // An array's item, counted from 0; a negative index counts from the end
+  // (-1 is the last). none past the end or when this isn't an array.
+  fn at(self, i: Int) -> Value? {
+    match self {
+      Arr(items) -> {
+        let k = if i < 0 { items.len() + i } else { i }
+        if k < 0 or k >= items.len() {
+          return none
+        }
+        items[k]
+      }
+      _ -> none
+    }
+  }
+
+  // ---------------------------------------------------------------- changed copies
+
+  // A copy of a map with a text key set (added at the end, or replaced
+  // where it is). Anything else becomes a map first.
+  fn with(self, key: String, v: Value) -> Value {
+    self.with_value(Text(key), v)
+  }
+
+  fn with_int(self, key: Int, v: Value) -> Value {
+    self.with_value(Whole(key), v)
+  }
+
+  fn with_value(self, key: Value, v: Value) -> Value {
+    match self {
+      Dict(p) -> Dict(p.set(key, v))
+      _ -> Dict(Pairs().set(key, v))
+    }
+  }
+
+  // A copy of a map without `key`; other values come back as they are.
+  fn without(self, key: Value) -> Value {
+    match self {
+      Dict(p) -> Dict(p.without(key))
+      _ -> self
+    }
+  }
+
+  // A copy of an array with `v` added at the end. Anything else becomes an
+  // array first.
+  fn push(self, v: Value) -> Value {
+    match self {
+      Arr(items) -> {
+        var list = items
+        list.push(v)
+        Arr(list)
+      }
+      _ -> Arr([v])
+    }
+  }
+
+  // ---------------------------------------------------------------- writing and comparing
+
+  // The CBOR bytes: shortest numbers and lengths, maps in their own order.
+  fn encode(self) -> Bytes {
+    encode_with(self, EncodeOptions())
+  }
+
+  // The one encoding RFC 8949 section 4.2.1 defines for this value (sorted
+  // keys too): what to sign, hash or compare. CTAP2's canonical form.
+  fn encode_deterministic(self) -> Bytes {
+    encode_with(self, EncodeOptions(sort: "bytewise"))
+  }
+
+  // The value as people write it (RFC 8949 section 8): {1: h'0102'}.
+  fn diagnostic(self) -> String {
+    diagnostic(self)
+  }
+
+  // The value as JSON text, converted as RFC 8949 section 6.1 advises.
+  fn to_json(self) -> String {
+    to_json(self)
+  }
+
+  // The same value, whatever the order of map keys. 1 and 1.0 differ.
+  fn equals(self, other: Value) -> Bool {
+    equal(self, other)
+  }
+}
+
+// ================================================================ maps: Pairs
+
+// How many keys a map reaches before a Map index is kept for lookups.
+let INDEX_AT = 17
+
+/*
+  A map's keys and values, in the order they were written. Small maps are
+  searched in order; from 17 keys on, or when a key is itself an array, a
+  map or a tag, an index makes lookups constant.
+*/
+type Pairs {
+  names: List[Value] = []
+  vals: List[Value] = []
+  index: Map[String, Int] = {}
+
+  fn len(self) -> Int {
+    self.names.len()
+  }
+
+  // Where `key` is, or -1.
+  fn find(self, key: Value) -> Int {
+    if self.index.len() > 0 {
+      return self.index[key_name(key)] ?? -1
+    }
+
+    place_of(self.names, key)
+  }
+
+  fn get(self, key: Value) -> Value? {
+    let i = self.find(key)
+    if i < 0 {
+      return none
+    }
+    self.vals[i]
+  }
+
+  // The key and the value at position `i` (from 0).
+  fn key(self, i: Int) -> Value {
+    self.names[i]
+  }
+
+  fn value(self, i: Int) -> Value {
+    self.vals[i]
+  }
+
+  // Adds a key known not to be there yet (`put` when it might be).
+  var fn add(self, key: Value, v: Value) {
+    self.names.push(key)
+    self.vals.push(v)
+
+    if self.index.len() > 0 {
+      self.index[key_name(key)] = self.names.len() - 1
+    } else if self.names.len() >= INDEX_AT or is_nested(key) {
+      self.index = index_of(self.names)
+    }
+  }
+
+  // Sets `key`: replaced where it is, or added at the end.
+  var fn put(self, key: Value, v: Value) {
+    let i = self.find(key)
+    if i >= 0 {
+      self.vals[i] = v
+      return
+    }
+    self.add(key, v)
+  }
+
+  // A copy with `key` set.
+  fn set(self, key: Value, v: Value) -> Pairs {
+    var p = self
+    p.put(key, v)
+    p
+  }
+
+  // A copy without `key`.
+  fn without(self, key: Value) -> Pairs {
+    let at = self.find(key)
+    if at < 0 {
+      return self
+    }
+
+    var p = Pairs()
+    for i in 0..self.names.len() {
+      if i != at {
+        p.add(self.names[i], self.vals[i])
+      }
+    }
+    p
+  }
+}
+
+// Where `key` is in a short list of keys, or -1.
+private fn place_of(names: List[Value], key: Value) -> Int {
+  let name = if is_plain(key) { "" } else { key_name(key) }
+  for i in 0..names.len() {
+    if same_key(names[i], key, name) {
+      return i
+    }
+  }
+  -1
+}
+
+// Each key's position.
+private fn index_of(names: List[Value]) -> Map[String, Int] {
+  var m: Map[String, Int] = {}
+  for i in 0..names.len() {
+    m[key_name(names[i])] = i
+  }
+  m
+}
+
+// A key as text, different for different keys: what the index holds.
+private fn key_name(key: Value) -> String {
+  match shortest_number(key) {
+    Text(s) -> "t{s}"
+    Whole(n) -> "i{n}"
+    _ -> "x{key.encode_deterministic().hex()}"
+  }
+}
+
+// Text, whole numbers and bytes compare directly, without their key_name.
+private fn is_plain(key: Value) -> Bool {
+  match key {
+    Text(_) -> true
+    Whole(_) -> true
+    Binary(_) -> true
+    _ -> false
+  }
+}
+
+// A key that holds other values: slow to compare, so it's always indexed.
+private fn is_nested(key: Value) -> Bool {
+  key.is_array() or key.is_map() or key.is_tag()
+}
+
+// Whether `a` is the same key as `b`, whose key_name is `name` unless
+// `b` is plain.
+private fn same_key(a: Value, b: Value, name: String) -> Bool {
+  match b {
+    Text(s) -> {
+      match a {
+        Text(t) -> s == t
+        _ -> false
+      }
+    }
+    Whole(n) -> {
+      match a {
+        Whole(m) -> n == m
+        _ -> false
+      }
+    }
+    Binary(x) -> {
+      match a {
+        Binary(y) -> x == y
+        _ -> false
+      }
+    }
+    _ -> key_name(a) == name
+  }
+}
+
+// ================================================================ making values
+
+fn bool(b: Bool) -> Value {
+  Bool(b)
+}
+
+fn int(n: Int) -> Value {
+  Whole(n)
+}
+
+fn float(x: Float) -> Value {
+  Real(x)
+}
+
+fn string(s: String) -> Value {
+  Text(s)
+}
+
+fn bytes(b: Bytes) -> Value {
+  Binary(b)
+}
+
+fn array(items: List[Value]) -> Value {
+  Arr(items)
+}
+
+// A list of strings as an array of text.
+fn strings(items: List[String]) -> Value {
+  var out: List[Value] = []
+  for s in items {
+    out.push(Text(s))
+  }
+  Arr(out)
+}
+
+// An empty map; add to it with `.with(key, value)`.
+fn empty_map() -> Value {
+  Dict(Pairs())
+}
+
+/*
+  A map from its keys and values, in order: the way to make a large one,
+  as the builder and `with` copy what they add to. Invalid when a key is
+  there twice, or the lists aren't as long as each other.
+*/
+fn map_of(keys: List[Value], values: List[Value]) -> Value! {
+  if keys.len() != values.len() {
+    return Invalid("{keys.len()} keys for {values.len()} values")
+  }
+  let index = index_of(keys)
+  if index.len() != keys.len() {
+    return Invalid("a key is there twice")
+  }
+
+  var nested = false
+  for k in keys {
+    nested = nested or is_nested(k)
+  }
+  if nested or keys.len() >= INDEX_AT {
+    return Dict(Pairs(keys, values, index))
+  }
+  Dict(Pairs(names: keys, vals: values))
+}
+
+// `v` with a tag number (from IANA's registry) around it.
+fn tag(number: Int, v: Value) -> Value {
+  Tag(number, v)
+}
+
+// A moment as tag 1: seconds since 1970, with a fraction only when it has one.
+fn timestamp(t: time.Time) -> Value {
+  if t.nanosecond() == 0 {
+    return Tag(1, Whole(t.unix()))
+  }
+  Tag(1, Real(t.unix().to_float() + t.nanosecond().to_float() / 1000000000.0))
+}
+
+// A moment as tag 0: RFC 3339 text ("2026-12-17T09:30:00-05:00").
+fn date_text(t: time.Time) -> Value {
+  Tag(0, Text(t.iso()))
+}
+
+// `v` encoded, and carried as bytes in tag 24.
+fn embedded(v: Value) -> Value {
+  Tag(24, Binary(v.encode()))
+}
+
+// `v` in tag 55799, which marks a file as CBOR (it starts with d9d9f7).
+fn self_described(v: Value) -> Value {
+  Tag(55799, v)
+}
+
+// A simple value: Invalid for 20 to 31 (false, true, null, undefined and
+// the reserved ones) and past 255.
+fn simple(code: Int) -> Value! {
+  if code < 0 or code > 255 or code >= 20 and code < 32 {
+    return Invalid("simple({code}) can't be made: it's 0 to 19 or 32 to 255")
+  }
+  Simple(code)
+}
+
+/*
+  Any BinX value as a tree: Int, Float, Decimal, Bool, String, lists, maps,
+  optionals and your own types, with the names `json.encode` gives them.
+
+    let data = cbor.from(Order(city: "Montreal", cents: 1437)).encode()
+
+  The other way: `let o: Order? = json.decode(cbor.decode(data).to_json())`.
+*/
+fn from(value: Json) -> Value {
+  from_json_at(value, 0).value
+}
+
+// ---------------------------------------------------------------- builders
+
+/*
+  Builds a map a pair at a time; the `_at` forms take whole-number keys:
+
+    cbor.map().string("fmt", "none").bytes("authData", data).done()
+    cbor.map().int_at(1, 2).int_at(3, -7).done()
+*/
+type MapBuilder {
+  pairs: Pairs = Pairs()
+
+  fn pair(self, key: Value, v: Value) -> MapBuilder {
+    var b = self
+    b.pairs.put(key, v)
+    b
+  }
+
+  fn value(self, key: String, v: Value) -> MapBuilder {
+    self.pair(Text(key), v)
+  }
+
+  fn string(self, key: String, s: String) -> MapBuilder {
+    self.pair(Text(key), Text(s))
+  }
+
+  fn int(self, key: String, n: Int) -> MapBuilder {
+    self.pair(Text(key), Whole(n))
+  }
+
+  fn float(self, key: String, x: Float) -> MapBuilder {
+    self.pair(Text(key), Real(x))
+  }
+
+  fn bool(self, key: String, b: Bool) -> MapBuilder {
+    self.pair(Text(key), Bool(b))
+  }
+
+  fn bytes(self, key: String, b: Bytes) -> MapBuilder {
+    self.pair(Text(key), Binary(b))
+  }
+
+  fn value_at(self, key: Int, v: Value) -> MapBuilder {
+    self.pair(Whole(key), v)
+  }
+
+  fn int_at(self, key: Int, n: Int) -> MapBuilder {
+    self.pair(Whole(key), Whole(n))
+  }
+
+  fn string_at(self, key: Int, s: String) -> MapBuilder {
+    self.pair(Whole(key), Text(s))
+  }
+
+  fn bytes_at(self, key: Int, b: Bytes) -> MapBuilder {
+    self.pair(Whole(key), Binary(b))
+  }
+
+  fn done(self) -> Value {
+    Dict(self.pairs)
+  }
+}
+
+fn map() -> MapBuilder {
+  MapBuilder()
+}
+
+// Builds an array an item at a time: `cbor.list().string("Laval").int(3).done()`.
+type ArrayBuilder {
+  list: List[Value] = []
+
+  fn value(self, v: Value) -> ArrayBuilder {
+    var b = self
+    b.list.push(v)
+    b
+  }
+
+  fn string(self, s: String) -> ArrayBuilder {
+    self.value(Text(s))
+  }
+
+  fn int(self, n: Int) -> ArrayBuilder {
+    self.value(Whole(n))
+  }
+
+  fn float(self, x: Float) -> ArrayBuilder {
+    self.value(Real(x))
+  }
+
+  fn bool(self, b: Bool) -> ArrayBuilder {
+    self.value(Bool(b))
+  }
+
+  fn bytes(self, b: Bytes) -> ArrayBuilder {
+    self.value(Binary(b))
+  }
+
+  fn done(self) -> Value {
+    Arr(self.list)
+  }
+}
+
+fn list() -> ArrayBuilder {
+  ArrayBuilder()
+}
+
+// ================================================================ reading: decode
+
+/*
+  How strictly and how far `decode_with` reads. The defaults accept every
+  valid CBOR value of RFC 8949, and nothing invalid.
+*/
+type Options {
+  // A key written twice in one map: "error" refuses the data (RFC 8949
+  // calls such a map invalid, and readers that disagree on which value
+  // counts are a known way in for attackers); "last" keeps the last value
+  // at the first one's place, "first" keeps the first.
+  duplicates: String = "error"
+
+  // Arrays, maps and tags inside each other at most this deep.
+  max_depth: Int = 128
+
+  // Arrays, maps and tags used as map keys, inside each other at most this
+  // deep: comparing keys costs their whole size at every level.
+  max_key_depth: Int = 4
+
+  // The whole data at most this many bytes (0: no limit).
+  max_size: Int = 16777216
+
+  // One text or byte string at most this many bytes (0: no limit).
+  max_string: Int = 0
+
+  // One array or map at most this many items or pairs (0: no limit).
+  max_items: Int = 0
+
+  // Accept strings, arrays and maps of indefinite length.
+  indefinite: Bool = true
+
+  // Accept tags. CTAP2 and WebAuthn data has none.
+  tags: Bool = true
+
+  // "bytewise" accepts only the deterministic encoding of RFC 8949 section
+  // 4.2.1 (CTAP2's canonical form: shortest numbers, sorted keys, no
+  // indefinite lengths); "length_first" the older order of RFC 7049
+  // section 3.9. "" accepts any encoding.
+  deterministic: String = ""
+}
+
+// What every read carries: the data, its length and the options.
+type Ctx {
+  b: Bytes
+  n: Int
+  o: Options
+}
+
+// A value read, and where the data after it starts.
+type Got {
+  value: Value
+  at: Int
+}
+
+/*
+  Reads one CBOR value, which must be the whole data. Invalid when it isn't
+  CBOR, with the byte (from 0) in the message and the field "offset".
+*/
+fn decode(data: Bytes) -> Value! {
+  decode_with(data, Options())
+}
+
+fn decode_with(data: Bytes, o: Options) -> Value! {
+  let got = decode_first(data, 0, o)
+  if got.at < data.len() {
+    fail(got.at, "{data.len() - got.at} more bytes after the value: only one is allowed")?
+  }
+  got.value
+}
+
+/*
+  Reads the value that starts at byte `at`, and says where it ends (`.at`):
+  for CBOR followed by something else, as in WebAuthn's authenticator data.
+*/
+fn decode_first(data: Bytes, at: Int, o: Options) -> Got! {
+  let cx = Ctx(data, data.len(), o)
+  if o.max_size > 0 and cx.n > o.max_size {
+    fail(0, "the data is {cx.n} bytes, more than the limit of {o.max_size}")?
+  }
+  if at < 0 or at > cx.n {
+    fail(at, "past the end of the data ({cx.n} bytes)")?
+  }
+  read(cx, at, 0)
+}
+
+// Every value of a CBOR sequence (RFC 8742): values one after the other.
+fn decode_sequence(data: Bytes, o: Options) -> List[Value]! {
+  var out: List[Value] = []
+  var at = 0
+  while at < data.len() {
+    let got = decode_first(data, at, o)
+    out.push(got.value)
+    at = got.at
+  }
+  out
+}
+
+// Whether `data` is one valid CBOR value, by the default options.
+fn valid(data: Bytes) -> Bool {
+  match decode(data) {
+    ok(_) -> true
+    err(_) -> false
+  }
+}
+
+private fn fail(at: Int, what: String) -> ! {
+  return Invalid("byte {at}: {what}", {"offset": "{at}"})
+}
+
+// How many bytes after the first hold the number of a head.
+private fn arg_size(info: Int) -> Int {
+  if info < 24 or info == 31 {
+    return 0
+  }
+  1 << (info - 24)
+}
+
+// The number of a head at `at`: its low bits, or the bytes that follow.
+// 8 bytes give their 64 bits, so from 2^63 on the Int is negative.
+private fn arg_at(b: Bytes, at: Int, info: Int) -> Int {
+  match info {
+    24 -> b.byte(at + 1)
+    25 -> b.uint16_be(at + 1)
+    26 -> b.uint32_be(at + 1)
+    27 -> b.int64_be(at + 1)
+    _ -> info
+  }
+}
+
+private fn read(cx: Ctx, at: Int, depth: Int) -> Got! {
+  if at >= cx.n {
+    fail(at, "the data ends where a value should start")?
+  }
+
+  let first = cx.b.byte(at)
+  let major = first >> 5
+  let info = first & 31
+  if info > 27 and info < 31 {
+    fail(at, "0x{hex2(first)} isn't a CBOR head (lengths 28 to 30 are reserved)")?
+  }
+
+  let next = at + 1 + arg_size(info)
+  if next > cx.n {
+    fail(at, "the data ends inside a head")?
+  }
+  if info == 31 {
+    return read_indefinite(cx, at, major, depth)
+  }
+
+  let arg = arg_at(cx.b, at, info)
+  if major == 7 {
+    return read_simple(cx, at, info, arg, next)
+  }
+  if cx.o.deterministic != "" and not shortest(info, arg) {
+    fail(at, "a number or length isn't in its shortest form")?
+  }
+
+  match major {
+    0 -> Got(whole(false, arg), next)
+    1 -> Got(whole(true, arg), next)
+    2 -> {
+      check_string(cx, at, next, arg)?
+      Got(Binary(cx.b.slice(next, next + arg)), next + arg)
+    }
+    3 -> {
+      check_string(cx, at, next, arg)?
+      Got(Text(text_at(cx, next, arg)?), next + arg)
+    }
+    4 -> read_array(cx, at, next, arg, depth)
+    5 -> {
+      check_count(cx, at, next, arg, 2)?
+      read_map(cx, at, next, arg, depth)
+    }
+    _ -> read_tag(cx, at, next, arg, depth)
+  }
+}
+
+// Whether a head's number uses as few bytes as it can.
+private fn shortest(info: Int, arg: Int) -> Bool {
+  match info {
+    24 -> arg >= 24
+    25 -> arg > 0xFF
+    26 -> arg > 0xFFFF
+    27 -> arg < 0 or arg > 0xFFFF_FFFF
+    _ -> true
+  }
+}
+
+// A whole number from its sign and 64 bits.
+private fn whole(negative: Bool, arg: Int) -> Value {
+  if arg < 0 {
+    return Huge(negative, arg)
+  }
+  if negative { Whole(-1 - arg) } else { Whole(arg) }
+}
+
+private fn check_depth(cx: Ctx, at: Int, depth: Int) -> ! {
+  if depth >= cx.o.max_depth {
+    fail(at, "nesting deeper than {cx.o.max_depth} levels")?
+  }
+}
+
+// ---------------------------------------------------------------- strings
+
+// Fails unless a string of `size` bytes fits in the data and the limit.
+private fn check_string(cx: Ctx, at: Int, start: Int, size: Int) -> ! {
+  if size < 0 or size > cx.n - start {
+    fail(at, "a string is longer than the data left")?
+  }
+  if cx.o.max_string > 0 and size > cx.o.max_string {
+    fail(at, "a string of {size} bytes, more than the limit of {cx.o.max_string}")?
+  }
+}
+
+private fn text_at(cx: Ctx, start: Int, size: Int) -> String! {
+  match cx.b.slice(start, start + size).to_string() {
+    some(s) -> s
+    none -> Invalid("byte {start}: text that isn't UTF-8", {"offset": "{start}"})
+  }
+}
+
+// A string of indefinite length: whole pieces of the same kind, up to a break.
+private fn read_pieces(cx: Ctx, at: Int, major: Int) -> Got! {
+  var binary: List[Bytes] = []
+  var texts: List[String] = []
+  var total = 0
+  var i = at + 1
+
+  while true {
+    if i >= cx.n {
+      fail(at, "the data ends inside a string of indefinite length")?
+    }
+    let first = cx.b.byte(i)
+    if first == 0xFF {
+      break
+    }
+    let info = first & 31
+    if first >> 5 != major or info > 27 {
+      fail(i, "a string of indefinite length holds only whole strings of its own kind")?
+    }
+
+    let start = i + 1 + arg_size(info)
+    if start > cx.n {
+      fail(i, "the data ends inside a head")?
+    }
+    let size = arg_at(cx.b, i, info)
+    check_string(cx, i, start, size)?
+    total += size
+    check_string(cx, at, 0, total)?
+
+    if major == 2 {
+      binary.push(cx.b.slice(start, start + size))
+    } else {
+      texts.push(text_at(cx, start, size)?)
+    }
+    i = start + size
+  }
+
+  if major == 2 {
+    return Got(Binary(joined(binary)), i + 1)
+  }
+  Got(Text(texts.join("")), i + 1)
+}
+
+// ---------------------------------------------------------------- arrays, maps and tags
+
+// Fails unless `count` items of at least `each` bytes could be in the data:
+// a few bytes can't announce a billion items.
+private fn check_count(cx: Ctx, at: Int, start: Int, count: Int, each: Int) -> ! {
+  if count < 0 or count > (cx.n - start) / each {
+    fail(at, "more items announced than the data left can hold")?
+  }
+  check_items(cx, at, count)
+}
+
+private fn check_items(cx: Ctx, at: Int, count: Int) -> ! {
+  if cx.o.max_items > 0 and count > cx.o.max_items {
+    fail(at, "more than the limit of {cx.o.max_items} items")?
+  }
+}
+
+private fn read_array(cx: Ctx, at: Int, start: Int, count: Int, depth: Int) -> Got! {
+  check_depth(cx, at, depth)
+  check_count(cx, at, start, count, 1)
+  var items: List[Value] = []
+  var i = start
+  for _ in 0..count {
+    let got = read(cx, i, depth + 1)
+    items.push(got.value)
+    i = got.at
+  }
+  Got(Arr(items), i)
+}
+
+// A map of `count` pairs, or up to a break when `count` is -1.
+private fn read_map(cx: Ctx, at: Int, start: Int, count: Int, depth: Int) -> Got! {
+  check_depth(cx, at, depth)
+  let sorted = cx.o.deterministic != ""
+  var p = Pairs()
+  var names: List[Value] = []
+  var vals: List[Value] = []
+  var index: Map[String, Int] = {}
+  var before_start = 0
+  var before_end = 0
+  var i = start
+  var k = 0
+
+  while k != count and not (count < 0 and i < cx.n and cx.b.byte(i) == 0xFF) {
+    check_items(cx, at, k + 1)
+    let key = read_key(cx, i, depth + 1)
+    if sorted {
+      // In order, and never equal: that finds a key written twice as well.
+      if k > 0 {
+        check_order(cx, cx.b.slice(before_start, before_end), cx.b.slice(i, key.at), i)?
+      }
+      before_start = i
+      before_end = key.at
+    }
+
+    let v = read(cx, key.at, depth + 1)
+    var same = -1
+    if index.len() > 0 {
+      same = index[key_name(key.value)] ?? -1
+    } else {
+      same = place_of(names, key.value)
+    }
+
+    if same < 0 {
+      names.push(key.value)
+      vals.push(v.value)
+      if index.len() > 0 {
+        index[key_name(key.value)] = names.len() - 1
+      } else if names.len() >= INDEX_AT or is_nested(key.value) {
+        index = index_of(names)
+      }
+    } else if cx.o.duplicates == "last" {
+      vals[same] = v.value
+    } else if cx.o.duplicates != "first" {
+      fail(i, "the key {brief(key.value)} is twice in one map")?
+    }
+    i = v.at
+    k += 1
+  }
+
+  p.names = names
+  p.vals = vals
+  p.index = index
+  Got(Dict(p), if count < 0 { i + 1 } else { i })
+}
+
+// A map key: read with less depth left than other values.
+private fn read_key(cx: Ctx, at: Int, depth: Int) -> Got! {
+  let least = cx.o.max_depth - cx.o.max_key_depth
+  read(cx, at, if depth > least { depth } else { least })
+}
+
+private fn check_order(cx: Ctx, last: Bytes, key: Bytes, at: Int) -> ! {
+  let by_length = cx.o.deterministic == "length_first"
+  if not key_before(last, key, by_length) {
+    fail(at, "map keys aren't sorted")?
+  }
+}
+
+// A key for a message: short, whatever the data holds.
+private fn brief(key: Value) -> String {
+  match key {
+    Whole(n) -> "{n}"
+    Text(s) -> if s.len() <= 60 { json.encode(s) } else { "(a text of {s.len()} bytes)" }
+    _ -> "({key.kind()})"
+  }
+}
+
+private fn read_tag(cx: Ctx, at: Int, start: Int, number: Int, depth: Int) -> Got! {
+  check_depth(cx, at, depth)
+  if not cx.o.tags {
+    fail(at, "tags aren't accepted here (tag {number})")?
+  }
+  let got = read(cx, start, depth + 1)
+  if cx.o.deterministic != "" and (number == 2 or number == 3) and got.value.is_bytes() {
+    let digits = got.value.as_bytes() ?? "".to_bytes()
+    if digits.len() <= 8 or digits.byte(0) == 0 {
+      fail(at, "a big number that isn't in its shortest form")?
+    }
+  }
+  Got(Tag(number, got.value), got.at)
+}
+
+// Strings, arrays and maps whose end is marked by a break (0xFF).
+private fn read_indefinite(cx: Ctx, at: Int, major: Int, depth: Int) -> Got! {
+  if major == 7 {
+    fail(at, "a break (0xFF) with nothing of indefinite length to end")?
+  }
+  if major < 2 or major == 6 {
+    fail(at, "0x{hex2(cx.b.byte(at))} isn't a CBOR head (numbers and tags have no indefinite length)")?
+  }
+  if not cx.o.indefinite or cx.o.deterministic != "" {
+    fail(at, "indefinite lengths aren't accepted here")?
+  }
+  if major < 4 {
+    return read_pieces(cx, at, major)
+  }
+
+  if major == 5 {
+    return read_map(cx, at, at + 1, -1, depth)
+  }
+
+  check_depth(cx, at, depth)
+  var items: List[Value] = []
+  var i = at + 1
+  while i >= cx.n or cx.b.byte(i) != 0xFF {
+    check_items(cx, at, items.len() + 1)
+    let got = read(cx, i, depth + 1)
+    items.push(got.value)
+    i = got.at
+  }
+  Got(Arr(items), i + 1)
+}
+
+// ---------------------------------------------------------------- floats and simple values
+
+private fn read_simple(cx: Ctx, at: Int, info: Int, arg: Int, next: Int) -> Got! {
+  match info {
+    20 -> Got(Bool(false), next)
+    21 -> Got(Bool(true), next)
+    22 -> Got(Null, next)
+    23 -> Got(Undefined, next)
+    24 -> {
+      if arg < 32 {
+        fail(at, "simple({arg}) in two bytes: only 32 to 255 are allowed there")?
+      }
+      Got(Simple(arg), next)
+    }
+    25 -> read_float(cx, at, half_to_float(arg), next)
+    26 -> read_float(cx, at, math.float32_from_bits(arg), next)
+    27 -> read_float(cx, at, math.float_from_bits(arg), next)
+    _ -> Got(Simple(arg), next)
+  }
+}
+
+private fn read_float(cx: Ctx, at: Int, x: Float, next: Int) -> Got! {
+  if cx.o.deterministic != "" and Real(x).encode() != cx.b.slice(at, next) {
+    fail(at, "a float isn't in its shortest form")?
+  }
+  Got(Real(x), next)
+}
+
+// A 16-bit float (IEEE 754 binary16) from its bits.
+private fn half_to_float(bits: Int) -> Float {
+  let sign = (bits & 0x8000) << 16
+  let exponent = (bits >> 10) & 31
+  let mantissa = bits & 0x3FF
+  if exponent == 0 {
+    // Zero, or a number too small to have a leading 1: mantissa / 2^24.
+    let x = mantissa.to_float() / 16777216.0
+    return if sign != 0 { -x } else { x }
+  }
+  let wide = if exponent == 31 { 255 } else { exponent + 112 }
+  math.float32_from_bits(sign | (wide << 23) | (mantissa << 13))
+}
+
+// The 16-bit float equal to a 32-bit one, both as bits; -1 when there's none.
+private fn half_of(bits: Int) -> Int {
+  let sign = (bits >> 16) & 0x8000
+  let exponent = ((bits >> 23) & 255) - 127
+  let mantissa = bits & 0x7FFFFF
+  if bits & 0x7FFF_FFFF == 0 {
+    return sign
+  }
+  if exponent == 128 {
+    return sign | 0x7C00
+  }
+  if exponent >= -14 and exponent <= 15 and mantissa & 0x1FFF == 0 {
+    return sign | ((exponent + 15) << 10) | (mantissa >> 13)
+  }
+  if exponent >= -24 and exponent < -14 {
+    let full = mantissa | 0x800000
+    let drop = -1 - exponent
+    if full & ((1 << drop) - 1) == 0 {
+      return sign | (full >> drop)
+    }
+  }
+  -1
+}
+
+// ================================================================ writing: encode
+
+type EncodeOptions {
+  // The order of map keys: "" keeps the map's own, "bytewise" sorts them by
+  // their encoded bytes (RFC 8949 section 4.2.1, CTAP2), "length_first"
+  // shorter ones first (RFC 7049 section 3.9). Sorting also writes numbers
+  // of tags 2 and 3 that fit a plain integer as one, as RFC 8949 asks.
+  sort: String = ""
+
+  // Write every float in 64 bits, instead of the shortest form that keeps
+  // its value.
+  wide_floats: Bool = false
+}
+
+fn encode(v: Value) -> Bytes {
+  encode_with(v, EncodeOptions())
+}
+
+fn encode_with(v: Value, o: EncodeOptions) -> Bytes {
+  write_all([v], o)
+}
+
+// Values one after the other: a CBOR sequence (RFC 8742).
+fn encode_sequence(items: List[Value], o: EncodeOptions) -> Bytes {
+  write_all(items, o)
+}
+
+/*
+  The first byte of a string, array or map of indefinite length, for
+  writing one whose size isn't known yet: send it, then the encoded pieces
+  or items, then `end_indefinite()`.
+
+    conn.write_bytes(cbor.start_array())
+    conn.write_bytes(cbor.int(1).encode())
+    conn.write_bytes(cbor.end_indefinite())
+*/
+fn start_bytes() -> Bytes {
+  one_byte(0x5F)
+}
+
+fn start_text() -> Bytes {
+  one_byte(0x7F)
+}
+
+fn start_array() -> Bytes {
+  one_byte(0x9F)
+}
+
+fn start_map() -> Bytes {
+  one_byte(0xBF)
+}
+
+fn end_indefinite() -> Bytes {
+  one_byte(0xFF)
+}
+
+private fn one_byte(b: Int) -> Bytes {
+  Bytes.from_list([b]) ?? "".to_bytes()
+}
+
+// Strings from this length on are kept whole instead of copied byte by byte.
+let WHOLE_AT = 48
+
+// An array or a map being written: its values, and for a map its keys, with
+// their encoded bytes and order when they're sorted.
+type Frame {
+  names: List[Value] = []
+  vals: List[Value] = []
+  encoded: List[Bytes] = []
+  order: List[Int] = []
+
+  // Keys and values to write.
+  fn steps(self) -> Int {
+    self.names.len() + self.vals.len()
+  }
+}
+
+/*
+  Writes values with a stack of its own rather than by recursion: the bytes
+  stay in one list, `out`, that only this function adds to (a list handed
+  from function to function would be copied each time).
+*/
+private fn write_all(items: List[Value], o: EncodeOptions) -> Bytes {
+  let sorted = o.sort != ""
+  let nothing = Frame()
+  let no_bytes = "".to_bytes()
+  var out: List[Int] = []
+  var pieces: List[Bytes] = []
+  var frames: List[Frame] = [Frame(vals: items)]
+  var places: List[Int] = [0]
+  var top = 0
+
+  while top >= 0 {
+    let f = frames[top]
+    let step = places[top]
+    if step >= f.steps() {
+      top -= 1
+      continue
+    }
+    places[top] = step + 1
+
+    // What to write next: bytes ready to copy (`body`), after a head made of
+    // a first byte and the low `size` bytes of `bits`.
+    var body = no_bytes
+    var first = -1
+    var bits = 0
+    var size = 0
+    var major = -1
+    var v = Null
+    var inner = nothing
+
+    if f.names.len() == 0 {
+      v = f.vals[step]
+    } else {
+      let i = if sorted { f.order[step / 2] } else { step / 2 }
+      if step % 2 == 1 {
+        v = f.vals[i]
+      } else if sorted {
+        body = f.encoded[i]
+      } else {
+        v = f.names[i]
+      }
+    }
+
+    if sorted {
+      v = shortest_number(v)
+    }
+
+    if body.len() == 0 {
+      match v {
+        Null -> first = 0xF6
+        Undefined -> first = 0xF7
+        Bool(b) -> first = if b { 0xF5 } else { 0xF4 }
+        Whole(n) -> {
+          major = if n >= 0 { 0 } else { 1 }
+          bits = if n >= 0 { n } else { -1 - n }
+        }
+        Huge(negative, b) -> {
+          major = if negative { 1 } else { 0 }
+          bits = b
+        }
+        Real(x) -> {
+          size = if o.wide_floats { 8 } else { float_size(x) }
+          first = if size == 2 { 0xF9 } else if size == 4 { 0xFA } else { 0xFB }
+          bits = float_bits(x, size)
+        }
+        Text(s) -> {
+          major = 3
+          bits = s.len()
+          body = s.to_bytes()
+        }
+        Binary(b) -> {
+          major = 2
+          bits = b.len()
+          body = b
+        }
+        Arr(list) -> {
+          major = 4
+          bits = list.len()
+          inner = Frame(vals: list)
+        }
+        Dict(p) -> {
+          major = 5
+          bits = p.names.len()
+          inner = if sorted { sorted_frame(p, o) } else { Frame(names: p.names, vals: p.vals) }
+        }
+        Tag(number, content) -> {
+          major = 6
+          bits = number
+          inner = Frame(vals: [content])
+        }
+        Simple(code) -> {
+          check_simple(code)
+          major = 7
+          bits = code
+        }
+      }
+    }
+
+    // The head, its number in the shortest form.
+    if major >= 0 {
+      size = head_size(bits)
+      first = major << 5
+      if size == 0 {
+        first = first | bits
+      } else {
+        first = first | (if size == 1 { 24 } else if size == 2 { 25 } else if size == 4 { 26 } else { 27 })
+      }
+    }
+    if first >= 0 {
+      out.push(first)
+    }
+    var shift = size * 8 - 8
+    while shift >= 0 {
+      out.push((bits >> shift) & 255)
+      shift -= 8
+    }
+
+    if body.len() < WHOLE_AT {
+      for i in 0..body.len() {
+        out.push(body.byte(i))
+      }
+    } else {
+      pieces.push(Bytes.from_list(out) ?? "".to_bytes())
+      pieces.push(body)
+      out = []
+    }
+
+    // Then what's inside.
+    if inner.vals.len() > 0 {
+      top += 1
+      if top < frames.len() {
+        frames[top] = inner
+        places[top] = 0
+      } else {
+        frames.push(inner)
+        places.push(0)
+      }
+    }
+  }
+
+  pieces.push(Bytes.from_list(out) ?? "".to_bytes())
+  joined(pieces)
+}
+
+// How many bytes a head's number needs after the first: 0, 1, 2, 4 or 8. A
+// negative `bits` is a number from 2^63 on.
+private fn head_size(bits: Int) -> Int {
+  if bits < 0 or bits > 0xFFFF_FFFF {
+    return 8
+  }
+  if bits < 24 {
+    return 0
+  }
+  if bits <= 0xFF { 1 } else if bits <= 0xFFFF { 2 } else { 4 }
+}
+
+// The fewest bytes that keep a float's value: 2, 4 or 8. NaN has one form,
+// 0xF97E00.
+private fn float_size(x: Float) -> Int {
+  if x.is_nan() {
+    return 2
+  }
+  let narrow = math.float32_bits(x)
+  if math.float32_from_bits(narrow) != x {
+    return 8
+  }
+  if half_of(narrow) < 0 { 4 } else { 2 }
+}
+
+// A float's bits in 2, 4 or 8 bytes.
+private fn float_bits(x: Float, size: Int) -> Int {
+  if size == 8 {
+    return math.float_bits(x)
+  }
+  if size == 4 {
+    return math.float32_bits(x)
+  }
+  if x.is_nan() { 0x7E00 } else { half_of(math.float32_bits(x)) }
+}
+
+private fn check_simple(code: Int) {
+  if code < 0 or code > 255 or code >= 20 and code < 32 {
+    panic("cbor: simple({code}) can't be written: it's 0 to 19 or 32 to 255")
+  }
+}
+
+// A map with its keys encoded and put in order.
+private fn sorted_frame(p: Pairs, o: EncodeOptions) -> Frame {
+  var keys: List[Bytes] = []
+  for k in p.names {
+    keys.push(encode_with(k, o))
+  }
+  Frame(names: p.names, vals: p.vals, encoded: keys, order: sorted_order(keys, o.sort == "length_first"))
+}
+
+// Tags 2 and 3 as RFC 8949 section 3.4.3 prefers them: without leading
+// zeros, and as a plain integer when it fits. Other values as they are.
+private fn shortest_number(v: Value) -> Value {
+  match v {
+    Tag(number, content) -> {
+      if number != 2 and number != 3 or not content.is_bytes() {
+        return v
+      }
+      let digits = without_zeros(content.as_bytes() ?? "".to_bytes())
+      if digits.len() <= 8 {
+        return whole(number == 3, bits_of(digits))
+      }
+      Tag(number, Binary(digits))
+    }
+    _ -> v
+  }
+}
+
+// ---------------------------------------------------------------- the order of keys
+
+// Whether encoded key `a` comes strictly before `b`.
+private fn key_before(a: Bytes, b: Bytes, by_length: Bool) -> Bool {
+  if by_length and a.len() != b.len() {
+    return a.len() < b.len()
+  }
+  let n = if a.len() < b.len() { a.len() } else { b.len() }
+  for i in 0..n {
+    if a.byte(i) != b.byte(i) {
+      return a.byte(i) < b.byte(i)
+    }
+  }
+  a.len() < b.len()
+}
+
+// The positions of `keys` in sorted order (a merge sort, bottom up).
+private fn sorted_order(keys: List[Bytes], by_length: Bool) -> List[Int] {
+  var order: List[Int] = []
+  for i in 0..keys.len() {
+    order.push(i)
+  }
+
+  var width = 1
+  while width < keys.len() {
+    var next: List[Int] = []
+    var start = 0
+    while start < order.len() {
+      let middle = smaller(start + width, order.len())
+      let end = smaller(start + 2 * width, order.len())
+      var a = start
+      var b = middle
+      while a < middle or b < end {
+        if b >= end or a < middle and not key_before(keys[order[b]], keys[order[a]], by_length) {
+          next.push(order[a])
+          a += 1
+        } else {
+          next.push(order[b])
+          b += 1
+        }
+      }
+      start = end
+    }
+    order = next
+    width = width * 2
+  }
+  order
+}
+
+private fn smaller(a: Int, b: Int) -> Int {
+  if a < b { a } else { b }
+}
+
+// Whether two values are the same: maps in any key order, numbers of tags 2
+// and 3 equal to the plain integer. 1 and 1.0 differ, as RFC 8949 has it.
+fn equal(a: Value, b: Value) -> Bool {
+  a.encode_deterministic() == b.encode_deterministic()
+}
+
+// ================================================================ whole numbers of any size
+
+// The largest number of tags 2 and 3 turned into decimal, in bytes.
+let MAX_BIG = 1024
+
+/*
+  A whole number from its decimal text, of any size up to 2466 digits: a
+  plain integer from -2^64 to 2^64 - 1, tag 2 or 3 past that. Invalid when
+  it isn't one.
+*/
+fn integer(text: String) -> Value! {
+  let negative = text.starts_with("-")
+  let digits = if negative { text.slice(1, text.len()) } else { text }
+  if digits.len() == 0 or digits.len() > 2466 {
+    return Invalid("\"{text}\" isn't a whole number of 1 to 2466 digits")
+  }
+
+  // Little-endian bytes, times ten plus the next digit.
+  var limbs: List[Int] = []
+  for i in 0..digits.len() {
+    var carry = digits.byte(i) - 48
+    if carry < 0 or carry > 9 {
+      return Invalid("\"{text}\" isn't a whole number")
+    }
+    for k in 0..limbs.len() {
+      let n = limbs[k] * 10 + carry
+      limbs[k] = n & 0xFFFFFF
+      carry = n >> 24
+    }
+    if carry > 0 {
+      limbs.push(carry)
+    }
+  }
+  if limbs.len() == 0 {
+    return Whole(0)
+  }
+
+  // CBOR's negative numbers hold -1 - n.
+  if negative {
+    var k = 0
+    while limbs[k] == 0 {
+      limbs[k] = 0xFFFFFF
+      k += 1
+    }
+    limbs[k] = limbs[k] - 1
+  }
+
+  var out: List[Int] = []
+  for j in 0..limbs.len() {
+    let limb = limbs[limbs.len() - 1 - j]
+    out.push(limb >> 16)
+    out.push((limb >> 8) & 255)
+    out.push(limb & 255)
+  }
+  let big = without_zeros(Bytes.from_list(out) ?? "".to_bytes())
+  if big.len() <= 8 {
+    return whole(negative, bits_of(big))
+  }
+  Tag(if negative { 3 } else { 2 }, Binary(big))
+}
+
+// Big-endian bytes in decimal; -1 minus that when negative.
+private fn big_text(b: Bytes, negative: Bool) -> String {
+  // Nine digits at a time, least significant first.
+  var limbs: List[Int] = [0]
+  for i in 0..b.len() {
+    var carry = b.byte(i)
+    for k in 0..limbs.len() {
+      let n = limbs[k] * 256 + carry
+      limbs[k] = n % 1000000000
+      carry = n / 1000000000
+    }
+    if carry > 0 {
+      limbs.push(carry)
+    }
+  }
+
+  if negative {
+    var k = 0
+    while k < limbs.len() and limbs[k] == 999999999 {
+      limbs[k] = 0
+      k += 1
+    }
+    if k == limbs.len() {
+      limbs.push(1)
+    } else {
+      limbs[k] = limbs[k] + 1
+    }
+  }
+
+  var parts: List[String] = [if negative { "-" } else { "" }]
+  for j in 0..limbs.len() {
+    let text = "{limbs[limbs.len() - 1 - j]}"
+    if j > 0 {
+      parts.push("000000000".slice(text.len(), 9))
+    }
+    parts.push(text)
+  }
+  parts.join("")
+}
+
+// 64 bits as 8 bytes.
+private fn big_endian(bits: Int) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..8 {
+    out.push((bits >> (56 - 8 * i)) & 255)
+  }
+  Bytes.from_list(out) ?? "".to_bytes()
+}
+
+// Up to 8 bytes as their 64 bits.
+private fn bits_of(b: Bytes) -> Int {
+  var bits = 0
+  for i in 0..b.len() {
+    bits = (bits << 8) | b.byte(i)
+  }
+  bits
+}
+
+private fn without_zeros(b: Bytes) -> Bytes {
+  var i = 0
+  while i < b.len() and b.byte(i) == 0 {
+    i += 1
+  }
+  b.slice(i, b.len())
+}
+
+// The moment tags 0 and 1 hold.
+private fn tagged_time(number: Int, v: Value) -> time.Time? {
+  if number == 0 and v.is_string() {
+    let text = v.as_string() ?? ""
+
+    // time.parse also takes a date alone, or a time without its zone;
+    // RFC 3339, which tag 0 asks for, doesn't.
+    if text.len() < 20 {
+      return none
+    }
+    return match time.parse(text) {
+      ok(t) -> t
+      err(_) -> none
+    }
+  }
+  if number != 1 or not v.is_integer() and not v.is_float() {
+    return none
+  }
+
+  let x = v.as_float() ?? 0.0
+  if x.is_nan() or x.abs() > 9000000000.0 {
+    return none
+  }
+  match v {
+    Whole(n) -> time.from_unix(n)
+    _ -> {
+      let seconds = x.floor()
+      let ns = ((x - seconds) * 1000000000.0).round().to_int() ?? 0
+      time.from_unix(seconds.to_int() ?? 0).add(time.nanoseconds(ns))
+    }
+  }
+}
+
+// ================================================================ diagnostic notation
+
+/*
+  A value as RFC 8949 section 8 writes it for people: bytes as h'0102',
+  tags as 1(1363896240), maps as {"a": 1, 2: h''}. For logs and tests; it
+  isn't meant to be read back.
+*/
+fn diagnostic(v: Value) -> String {
+  match v {
+    Null -> "null"
+    Undefined -> "undefined"
+    Bool(b) -> if b { "true" } else { "false" }
+    Whole(n) -> "{n}"
+    Huge(_, _) -> v.integer_text() ?? ""
+    Real(x) -> float_text(x)
+    Text(s) -> json.encode(s)
+    Binary(b) -> "h'{b.hex()}'"
+    Arr(items) -> {
+      var parts: List[String] = []
+      for item in items {
+        parts.push(diagnostic(item))
+      }
+      "[{parts.join(", ")}]"
+    }
+    Dict(p) -> {
+      var parts: List[String] = []
+      for i in 0..p.len() {
+        parts.push("{diagnostic(p.names[i])}: {diagnostic(p.vals[i])}")
+      }
+      "\{{parts.join(", ")}\}"
+    }
+    Tag(number, content) -> {
+      let name = big_text(big_endian(number), false)
+      v.integer_text() ?? "{name}({diagnostic(content)})"
+    }
+    Simple(code) -> "simple({code})"
+  }
+}
+
+private fn float_text(x: Float) -> String {
+  if x.is_nan() {
+    return "NaN"
+  }
+  if x.abs() > 1.7976931348623157e308 {
+    return if x > 0.0 { "Infinity" } else { "-Infinity" }
+  }
+  "{x}"
+}
+
+// ================================================================ JSON
+
+/*
+  A value as JSON text, as RFC 8949 section 6.1 advises: bytes become
+  base64url text (or what tags 21 to 23 around them ask for: base64url,
+  base64, hex), big numbers base64url with `~` in front when negative, tags
+  are left out, and what JSON hasn't got (undefined, NaN, simple values)
+  becomes null. A key that isn't text becomes its JSON or diagnostic text.
+
+    let o: Order? = json.decode(cbor.decode(data).to_json())
+*/
+fn to_json(v: Value) -> String {
+  json_of(v, 21)
+}
+
+// `bytes_as` is the innermost tag 21, 22 or 23 around the value.
+private fn json_of(v: Value, bytes_as: Int) -> String {
+  match v {
+    Bool(b) -> if b { "true" } else { "false" }
+    Whole(n) -> "{n}"
+    Huge(_, _) -> v.integer_text() ?? ""
+    Real(x) -> if x.is_nan() or x.abs() > 1.7976931348623157e308 { "null" } else { "{x}" }
+    Text(s) -> json.encode(s)
+    Binary(b) -> {
+      match bytes_as {
+        22 -> json.encode(base64.encode(b))
+        23 -> json.encode(b.hex())
+        _ -> json.encode(base64.url_encode(b))
+      }
+    }
+    Arr(items) -> {
+      var parts: List[String] = []
+      for item in items {
+        parts.push(json_of(item, bytes_as))
+      }
+      "[{parts.join(",")}]"
+    }
+    Dict(p) -> {
+      var parts: List[String] = []
+      for i in 0..p.len() {
+        let key = p.names[i].as_string() ?? diagnostic(p.names[i])
+        parts.push("{json.encode(key)}:{json_of(p.vals[i], bytes_as)}")
+      }
+      "\{{parts.join(",")}\}"
+    }
+    Tag(number, content) -> {
+      if number == 3 and content.is_bytes() {
+        return json.encode("~{base64.url_encode(content.as_bytes() ?? "".to_bytes())}")
+      }
+      json_of(content, if number > 20 and number < 24 { number } else { bytes_as })
+    }
+    _ -> "null"
+  }
+}
+
+/*
+  The value of the JSON text at `at`. The text always comes from
+  `json.encode` (a `Json` parameter), so it's well formed, without spaces
+  between its parts.
+*/
+private fn from_json_at(text: String, at: Int) -> Got {
+  match text.byte(at) {
+    123 -> from_json_object(text, at)
+    91 -> from_json_array(text, at)
+    34 -> {
+      let end = string_end(text, at)
+      let s: String? = json.decode(text.slice(at, end))
+      Got(Text(s ?? ""), end)
+    }
+    116 -> Got(Bool(true), at + 4)
+    102 -> Got(Bool(false), at + 5)
+    110 -> Got(Null, at + 4)
+    _ -> {
+      var end = at
+      while end < text.len() and text.byte(end) != 44 and text.byte(end) != 93 and text.byte(end) != 125 {
+        end += 1
+      }
+      let number = text.slice(at, end)
+      let n = integer(number) catch Real(number.to_float() ?? 0.0)
+      Got(n, end)
+    }
+  }
+}
+
+private fn from_json_object(text: String, at: Int) -> Got {
+  var pairs = Pairs()
+  var i = at + 1
+  while text.byte(i) != 125 {
+    let key = from_json_at(text, i)
+    let v = from_json_at(text, key.at + 1)
+    pairs.put(key.value, v.value)
+    i = if text.byte(v.at) == 44 { v.at + 1 } else { v.at }
+  }
+  Got(Dict(pairs), i + 1)
+}
+
+private fn from_json_array(text: String, at: Int) -> Got {
+  var items: List[Value] = []
+  var i = at + 1
+  while text.byte(i) != 93 {
+    let v = from_json_at(text, i)
+    items.push(v.value)
+    i = if text.byte(v.at) == 44 { v.at + 1 } else { v.at }
+  }
+  Got(Arr(items), i + 1)
+}
+
+// Just past the closing quote of the JSON string that starts at `at`.
+private fn string_end(text: String, at: Int) -> Int {
+  var i = at + 1
+  while text.byte(i) != 34 {
+    i += if text.byte(i) == 92 { 2 } else { 1 }
+  }
+  i + 1
+}
+
+// ================================================================ small helpers
+
+// Bytes joined two by two, so each byte is copied a few times at most.
+private fn joined(parts: List[Bytes]) -> Bytes {
+  var list = parts
+  while list.len() > 1 {
+    var next: List[Bytes] = []
+    var i = 0
+    while i + 1 < list.len() {
+      next.push(list[i] + list[i + 1])
+      i += 2
+    }
+    if i < list.len() {
+      next.push(list[i])
+    }
+    list = next
+  }
+  if list.len() == 0 { "".to_bytes() } else { list[0] }
+}
+
+private fn hex2(b: Int) -> String {
+  "{(Bytes.from_list([b]) ?? "".to_bytes()).hex()}"
+}
+
+/*
+  Bytes from hex text, spaces and line breaks allowed ("a1 61 61 01"), for
+  tests and examples: none when it isn't hex.
+*/
+fn from_hex(text: String) -> Bytes? {
+  var out: List[Int] = []
+  var high = -1
+  for i in 0..text.len() {
+    let c = text.byte(i)
+    if c == 32 or c == 10 or c == 13 or c == 9 {
+      continue
+    }
+    let d = if c >= 48 and c <= 57 { c - 48 } else if c >= 97 and c <= 102 { c - 87 } else if c >= 65 and c <= 70 { c - 55 } else { -1 }
+    if d < 0 {
+      return none
+    }
+    if high < 0 {
+      high = d
+    } else {
+      out.push(high * 16 + d)
+      high = -1
+    }
+  }
+  if high >= 0 {
+    return none
+  }
+  Bytes.from_list(out)
+}
