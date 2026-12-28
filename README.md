@@ -161,7 +161,7 @@ Besides the RFC's examples: 60,000 random values and damaged ones, read and writ
 
 ## Speed
 
-The same work in BinX and in Go 1.25 with [ugorji/go/codec](https://github.com/ugorji/go) 1.3.2 into `any`, on `bench/orders.cbor`: 156 KB of made-up café orders (`bench/make_input.py`). ugorji doesn't look for keys written twice; cbor does. `binx bench` runs `cbor_bench.bx`; `cd bench/go && go test -bench .` runs the Go side. Apple M1, shared with other work at the time.
+The same work in BinX and in Go 1.25 with [ugorji/go/codec](https://github.com/ugorji/go) 1.3.2 into `any`, on `bench/orders.cbor`: 156 KB of made-up café orders (`bench/make_input.py`). ugorji doesn't look for keys written twice; cbor does. `binx bench` runs `bench/cbor_bench.bx`; `cd bench/go && go test -bench .` runs the Go side. Apple M1, shared with other work at the time.
 
 | Benchmark | BinX | BinX `--unchecked` | Go, ugorji |
 |---|---|---|---|
